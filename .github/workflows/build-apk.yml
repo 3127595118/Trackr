@@ -1,6 +1,5 @@
 name: build-apk
 
-# 触发：Actions 页面手动运行，或 push 到 main
 on:
   workflow_dispatch:
     inputs:
@@ -38,46 +37,84 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # 不再使用 android-actions/setup-android（该 action 有已知的偶发失败，
+      # 上次就是在这一步 7 秒内直接失败，后续步骤全部 skipped）。
+      # ubuntu-latest runner 自带 Android SDK，直接用，缺什么用 sdkmanager 补。
+      - name: Locate Android SDK
+        run: |
+          set -e
+          SDK=""
+          for d in /usr/local/lib/android/sdk "$ANDROID_SDK_ROOT" "$ANDROID_HOME" "$HOME/Android/Sdk"; do
+            if [ -n "$d" ] && [ -d "$d" ] && [ -d "$d/platforms" -o -d "$d/cmdline-tools" -o -d "$d/tools" ]; then
+              SDK="$d"; echo "FOUND SDK: $d"; break
+            fi
+          done
+          if [ -z "$SDK" ]; then
+            echo "::error::未找到预装 Android SDK"
+            ls -la /usr/local/lib/android 2>/dev/null || true
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "=== 现有 platforms ==="
+          ls "$SDK/platforms" 2>/dev/null || echo none
+          echo "=== 现有 build-tools ==="
+          ls "$SDK/build-tools" 2>/dev/null || echo none
+          echo "=== 现有 cmdline-tools ==="
+          ls "$SDK/cmdline-tools" 2>/dev/null || echo none
 
-      # 根因：本项目 compileSdk = 37，但 Google 仓库里没有 platforms;android-37。
-      # Android 37 按小版本发布，只有 platforms;android-37.0 / 37.1 / 37.2。
-      # 旧 workflow 装 "platforms;android-37" 静默失败（被 || true 吞掉），
-      # AGP 找不到 compileSdk 37 的平台 -> 构建失败。
       - name: Install SDK platform 37
         run: |
           set -e
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          SDK="$SDK"
 
-          echo "=== 仓库可用 android-37 平台 ==="
-          sdkmanager --list 2>/dev/null | grep -E "platforms;android-37" | head -10 || true
+          # 找 sdkmanager，找不到就用 cmdline-tools 现装
+          SM="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)"
+          if [ -z "$SM" ]; then
+            echo "sdkmanager 不存在，安装 cmdline-tools"
+            mkdir -p "$SDK/cmdline-tools"
+            cd /tmp
+            curl -fsSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q cmdtools.zip -d /tmp/cmdtools
+            mv /tmp/cmdtools/cmdline-tools "$SDK/cmdline-tools/latest"
+            SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "sdkmanager = $SM"
+          echo "SDKMANAGER=$SM" >> "$GITHUB_ENV"
 
+          yes | "$SM" --licenses > /dev/null 2>&1 || true
+
+          echo "=== 仓库可用 android-37 ==="
+          "$SM" --list 2>/dev/null | grep -E "platforms;android-37" | head -10 || true
+
+          # 关键：没有 platforms;android-37，只有 android-37.0 / 37.1 / 37.2
           for pkg in "platforms;android-37.0" "platforms;android-37.1" "platforms;android-37.2"; do
             echo "--- install $pkg ---"
-            sdkmanager --install "$pkg" "build-tools;37.0.0" "platform-tools" 2>&1 | tail -3 || true
-            if [ -d "$ANDROID_HOME/platforms/android-37.0" ] || [ -d "$ANDROID_HOME/platforms/android-37.1" ] || [ -d "$ANDROID_HOME/platforms/android-37.2" ]; then
-              echo "installed: $pkg"
+            "$SM" --install "$pkg" 2>&1 | tail -5 || true
+            if [ -d "$SDK/platforms/android-37.0" ] || [ -d "$SDK/platforms/android-37.1" ] || [ -d "$SDK/platforms/android-37.2" ]; then
+              echo "OK: $pkg"
               break
             fi
           done
 
-          echo "=== platforms ==="
-          ls "$ANDROID_HOME/platforms"
-          echo "=== build-tools ==="
-          ls "$ANDROID_HOME/build-tools" || true
+          "$SM" --install "build-tools;37.0.0" "platform-tools" 2>&1 | tail -5 || true
 
-          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37.1" ]; then
-            echo "::error::android-37.x 平台安装失败"
+          echo "=== platforms ==="
+          ls "$SDK/platforms"
+          echo "=== build-tools ==="
+          ls "$SDK/build-tools" || true
+
+          if [ ! -d "$SDK/platforms/android-37.0" ] && [ ! -d "$SDK/platforms/android-37.1" ] && [ ! -d "$SDK/platforms/android-37.2" ]; then
+            echo "::error::android-37.x 安装失败"
             exit 1
           fi
 
-      # AGP 9.5 的 CommonExtension 支持 compileSdkMinor（已核实字节码）。
-      # 注意：KotlinMultiplatformAndroidLibraryExtension 没有 compileSdkMinor，
-      # 所以 KmpLibraryConventionPlugin 不能加这个属性，只靠下面的目录软链解决。
-      - name: Patch compileSdk minor
+      - name: Patch compileSdk + softlink
         run: |
           set -e
+          SDK="$SDK"
+
           F="build-logic/convention/src/main/kotlin/com/trackr/buildlogic/TrackrBuild.kt"
           echo "=== before ==="
           grep -n "COMPILE_SDK" "$F" || true
@@ -85,7 +122,6 @@ jobs:
           if ! grep -q "COMPILE_SDK_MINOR" "$F"; then
             sed -i 's/const val COMPILE_SDK = 37/const val COMPILE_SDK = 37\n    const val COMPILE_SDK_MINOR = 0/' "$F"
           fi
-
           if ! grep -q "compileSdkMinor" "$F"; then
             sed -i 's/android\.compileSdk = TrackrVersions\.COMPILE_SDK/android.compileSdk = TrackrVersions.COMPILE_SDK\n    android.compileSdkMinor = TrackrVersions.COMPILE_SDK_MINOR/' "$F"
           fi
@@ -93,12 +129,18 @@ jobs:
           echo "=== after ==="
           grep -n "COMPILE_SDK\|compileSdkMinor" "$F" || true
 
-          # KMP 模块走软链：让 compileSdk = 37 能找到 platforms/android-37
-          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
-            ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
-            echo "softlink android-37 -> android-37.0"
+          # KMP 模块的 KotlinMultiplatformAndroidLibraryExtension 没有 compileSdkMinor，
+          # 靠目录软链让 compileSdk = 37 解析到 android-37.0
+          if [ ! -e "$SDK/platforms/android-37" ]; then
+            for cand in android-37.0 android-37.1 android-37.2; do
+              if [ -d "$SDK/platforms/$cand" ]; then
+                ln -s "$SDK/platforms/$cand" "$SDK/platforms/android-37"
+                echo "softlink android-37 -> $cand"
+                break
+              fi
+            done
           fi
-          ls -la "$ANDROID_HOME/platforms"
+          ls -la "$SDK/platforms"
 
       - name: Generate keystore
         run: |
@@ -137,3 +179,31 @@ jobs:
         run: |
           set +e
           mkdir -p out
+          find . -name "*.apk" -not -path "./out/*" -exec cp {} out/ \; 2>/dev/null
+          ls -lh out/ 2>/dev/null || echo NO_APK
+          cp build.log out/ 2>/dev/null || true
+          echo "=== 关键信息 ==="
+          grep -nE "FAILURE|What went wrong|error:|Could not|Caused by" build.log 2>/dev/null | head -40 || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.run_number }}
+          path: out/
+          if-no-files-found: warn
+
+      - name: Failure summary
+        if: failure()
+        run: |
+          {
+            echo "## 构建失败"
+            echo '### build.log 错误摘要'
+            echo '```'
+            grep -nE "FAILURE|What went wrong|error:|Could not|Caused by|Unresolved" build.log 2>/dev/null | head -50 || echo "no build.log"
+            echo '```'
+            echo '### build.log 尾部'
+            echo '```'
+            tail -120 build.log 2>/dev/null || echo "no build.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
