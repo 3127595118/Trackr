@@ -1,7 +1,5 @@
-----yaml-----
-name: Build APK
-on:
-  workflow_dispatch:
+name: build
+on: workflow_dispatch
 permissions:
   contents: write
 jobs:
@@ -9,45 +7,60 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: jdk21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - name: SDK
+
+      - name: android-sdk
+        uses: android-actions/setup-android@v3
+
+      - name: sdk-components
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
-      - name: Downgrade compileSdk
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
+
+      - name: downgrade-compilesdk
         run: |
-          grep -rl "compileSdk" --include=*.kts --include=*.kt . | grep -v /build/ | while read f; do
-            sed -i -E 's/compileSdk *[=(] *37 *\)?/compileSdk = 36/g' "$f"
+          grep -rl "compileSdk" --include="*.kts" --include="*.kt" . | grep -v "/build/" | while read -r f; do
+            sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*37/compileSdk = 36/g' "$f"
+            sed -i -E 's/compileSdk[[:space:]]*\([[:space:]]*37[[:space:]]*\)/compileSdk(36)/g' "$f"
+            sed -i -E 's/compileSdkVersion\(37\)/compileSdkVersion(36)/g' "$f"
           done
-          grep -rn "compileSdk" --include=*.kts . | grep -v /build/ || true
-      - name: Keystore
+          grep -rn "compileSdk" --include="*.kts" --include="*.kt" . | grep -v "/build/" || true
+
+      - name: keystore
         run: |
-          keytool -genkeypair -keystore $GITHUB_WORKSPACE/release.keystore \
-            -alias trackr -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass trackr123456 -keypass trackr123456 \
-            -dname "CN=Trackr,O=CI,C=CN"
-      - name: Build
+          keytool -genkeypair -keystore "$GITHUB_WORKSPACE/release.keystore" -alias trackr -keyalg RSA -keysize 2048 -validity 10000 -storepass trackr123456 -keypass trackr123456 -dname "CN=Trackr,O=CI,C=CN"
+
+      - name: build
         env:
           RELEASE_STORE_FILE: ${{ github.workspace }}/release.keystore
           RELEASE_STORE_PASSWORD: trackr123456
           RELEASE_KEY_ALIAS: trackr
           RELEASE_KEY_PASSWORD: trackr123456
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -Dorg.gradle.daemon=false
         run: |
-          chmod +x gradlew
-          ./gradlew :androidApp:assembleDebug --no-daemon --stacktrace 2>&1 | tail -100
-      - name: Collect
+          chmod +x ./gradlew
+          set +e
+          ./gradlew :androidApp:assembleDebug --no-daemon --stacktrace 2>&1 | tail -120
+          echo "EXIT=$?"
+
+      - name: collect
         if: always()
         run: |
           mkdir -p out
           find . -name "*.apk" -not -path "./out/*" -exec cp {} out/ \; 2>/dev/null || true
-          ls -lh out/
-      - uses: actions/upload-artifact@v4
+          ls -lh out/ 2>/dev/null || echo "empty"
+
+      - name: upload
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: apk
           path: out/*.apk
+          if-no-files-found: warn
