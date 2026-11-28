@@ -1,66 +1,139 @@
-name: build
-on: workflow_dispatch
+name: build-apk
+
+# 触发：Actions 页面手动运行，或 push 到 main
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'debug 或 release'
+        required: false
+        default: 'debug'
+        type: choice
+        options: [debug, release]
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'screenshots/**'
+      - 'docs/**'
+
 permissions:
   contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
-      - name: checkout
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: jdk21
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: android-sdk
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: sdk-components
+      # 根因：本项目 compileSdk = 37，但 Google 仓库里没有 platforms;android-37。
+      # Android 37 按小版本发布，只有 platforms;android-37.0 / 37.1 / 37.2。
+      # 旧 workflow 装 "platforms;android-37" 静默失败（被 || true 吞掉），
+      # AGP 找不到 compileSdk 37 的平台 -> 构建失败。
+      - name: Install SDK platform 37
         run: |
+          set -e
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" > /dev/null 2>&1 || true
 
-      - name: downgrade-compilesdk
-        run: |
-          grep -rl "compileSdk" --include="*.kts" --include="*.kt" . | grep -v "/build/" | while read -r f; do
-            sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*37/compileSdk = 36/g' "$f"
-            sed -i -E 's/compileSdk[[:space:]]*\([[:space:]]*37[[:space:]]*\)/compileSdk(36)/g' "$f"
-            sed -i -E 's/compileSdkVersion\(37\)/compileSdkVersion(36)/g' "$f"
+          echo "=== 仓库可用 android-37 平台 ==="
+          sdkmanager --list 2>/dev/null | grep -E "platforms;android-37" | head -10 || true
+
+          for pkg in "platforms;android-37.0" "platforms;android-37.1" "platforms;android-37.2"; do
+            echo "--- install $pkg ---"
+            sdkmanager --install "$pkg" "build-tools;37.0.0" "platform-tools" 2>&1 | tail -3 || true
+            if [ -d "$ANDROID_HOME/platforms/android-37.0" ] || [ -d "$ANDROID_HOME/platforms/android-37.1" ] || [ -d "$ANDROID_HOME/platforms/android-37.2" ]; then
+              echo "installed: $pkg"
+              break
+            fi
           done
-          grep -rn "compileSdk" --include="*.kts" --include="*.kt" . | grep -v "/build/" || true
 
-      - name: keystore
+          echo "=== platforms ==="
+          ls "$ANDROID_HOME/platforms"
+          echo "=== build-tools ==="
+          ls "$ANDROID_HOME/build-tools" || true
+
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37.1" ]; then
+            echo "::error::android-37.x 平台安装失败"
+            exit 1
+          fi
+
+      # AGP 9.5 的 CommonExtension 支持 compileSdkMinor（已核实字节码）。
+      # 注意：KotlinMultiplatformAndroidLibraryExtension 没有 compileSdkMinor，
+      # 所以 KmpLibraryConventionPlugin 不能加这个属性，只靠下面的目录软链解决。
+      - name: Patch compileSdk minor
         run: |
-          keytool -genkeypair -keystore "$GITHUB_WORKSPACE/release.keystore" -alias trackr -keyalg RSA -keysize 2048 -validity 10000 -storepass trackr123456 -keypass trackr123456 -dname "CN=Trackr,O=CI,C=CN"
+          set -e
+          F="build-logic/convention/src/main/kotlin/com/trackr/buildlogic/TrackrBuild.kt"
+          echo "=== before ==="
+          grep -n "COMPILE_SDK" "$F" || true
 
-      - name: build
+          if ! grep -q "COMPILE_SDK_MINOR" "$F"; then
+            sed -i 's/const val COMPILE_SDK = 37/const val COMPILE_SDK = 37\n    const val COMPILE_SDK_MINOR = 0/' "$F"
+          fi
+
+          if ! grep -q "compileSdkMinor" "$F"; then
+            sed -i 's/android\.compileSdk = TrackrVersions\.COMPILE_SDK/android.compileSdk = TrackrVersions.COMPILE_SDK\n    android.compileSdkMinor = TrackrVersions.COMPILE_SDK_MINOR/' "$F"
+          fi
+
+          echo "=== after ==="
+          grep -n "COMPILE_SDK\|compileSdkMinor" "$F" || true
+
+          # KMP 模块走软链：让 compileSdk = 37 能找到 platforms/android-37
+          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
+            echo "softlink android-37 -> android-37.0"
+          fi
+          ls -la "$ANDROID_HOME/platforms"
+
+      - name: Generate keystore
+        run: |
+          keytool -genkeypair \
+            -keystore "$GITHUB_WORKSPACE/release.keystore" \
+            -alias trackr -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass trackr123456 -keypass trackr123456 \
+            -dname "CN=Trackr,O=CI,C=CN"
+          ls -lh release.keystore
+
+      - name: Gradle version
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --version 2>&1 | head -25
+
+      - name: Build
         env:
           RELEASE_STORE_FILE: ${{ github.workspace }}/release.keystore
           RELEASE_STORE_PASSWORD: trackr123456
           RELEASE_KEY_ALIAS: trackr
           RELEASE_KEY_PASSWORD: trackr123456
-          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -Dorg.gradle.daemon=false
+          GRADLE_OPTS: >-
+            -Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g
+            -Dorg.gradle.daemon=false
         run: |
-          chmod +x ./gradlew
+          set -o pipefail
+          TASK=":androidApp:assembleDebug"
+          if [ "${{ github.event.inputs.build_type }}" = "release" ]; then
+            TASK=":androidApp:assembleRelease"
+          fi
+          echo ">>> $TASK"
+          ./gradlew "$TASK" --stacktrace --no-daemon 2>&1 | tee build.log
+
+      - name: Collect
+        if: always()
+        run: |
           set +e
-          ./gradlew :androidApp:assembleDebug --no-daemon --stacktrace 2>&1 | tail -120
-          echo "EXIT=$?"
-
-      - name: collect
-        if: always()
-        run: |
           mkdir -p out
-          find . -name "*.apk" -not -path "./out/*" -exec cp {} out/ \; 2>/dev/null || true
-          ls -lh out/ 2>/dev/null || echo "empty"
-
-      - name: upload
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apk
-          path: out/*.apk
-          if-no-files-found: warn
